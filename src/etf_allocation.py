@@ -32,11 +32,13 @@ EQUITY_ETFS = ("NIFTYBEES", "JUNIORBEES", "MID150BEES")
 GOLD_ETFS = ("GOLDBEES",)
 DEBT_ETFS = ("LTGILTBEES",)
 RISKY_DUAL = ("NIFTYBEES", "JUNIORBEES", "MID150BEES", "GOLDBEES")
-RISK_PARITY_ASSETS = ("NIFTYBEES", "GOLDBEES", "LTGILTBEES", CASH_SYMBOL)
+# Real market sleeves only — never put zero-vol CASH_65 inside inverse-vol RP.
+RISK_PARITY_ASSETS = ("NIFTYBEES", "GOLDBEES", "LTGILTBEES")
+VOL_FLOOR = 0.04
 
 # 2026 delivery-style ETF friction (rates as fractions).
-# Equity ETF STT = 0.1% sell-side (rate 0.001); gold/debt STT = 0.
-EQUITY_STT_SELL = 0.001
+# Equity ETF STT = 0.001% sell-side (rate 0.00001); gold/debt STT = 0.
+EQUITY_STT_SELL = 0.00001
 GOLD_DEBT_STT_SELL = 0.0
 EXCHANGE_BUNDLE = 0.000035  # ~0.0035% exchange/SEBI/GST bundle approximation
 STAMP_BUY = 0.00015  # 0.015%
@@ -78,12 +80,13 @@ class EtfCostModel:
 
 @dataclass(frozen=True)
 class EtfAllocConfig:
-    strategy: str = "dual_mom"
+    strategy: str = "risk_parity"
     top_k: int = 2
     rebalance: int = 21
     drift_buffer: float = 0.03
     mom_lookback: int = 126
     vol_lookback: int = 60
+    vol_floor: float = VOL_FLOOR
     capital: float = 1_500_000.0
     cash_yield: float = CASH_YIELD
     costs: EtfCostModel = field(default_factory=EtfCostModel)
@@ -97,6 +100,8 @@ class EtfAllocConfig:
             raise ValueError("rebalance must be >= 1")
         if self.drift_buffer < 0:
             raise ValueError("drift_buffer must be >= 0")
+        if self.vol_floor <= 0:
+            raise ValueError("vol_floor must be positive")
         if self.capital <= 0:
             raise ValueError("capital must be positive")
 
@@ -104,9 +109,23 @@ class EtfAllocConfig:
 def _try_kite() -> KiteDataAdapter | None:
     try:
         return KiteDataAdapter()
-    except Exception as exc:
-        print(f"[INFO] Kite unavailable ({exc}).")
-        return None
+    except Exception:
+        pass
+    token_path = Path("/tmp/kite_access_token.json")
+    if token_path.is_file():
+        try:
+            import json
+
+            payload = json.loads(token_path.read_text())
+            return KiteDataAdapter(
+                api_key=str(payload.get("api_key") or ""),
+                access_token=str(payload.get("access_token") or ""),
+            )
+        except Exception as exc:
+            print(f"[INFO] Kite token file unusable ({exc}).")
+            return None
+    print("[INFO] Kite unavailable (no env credentials / token file).")
+    return None
 
 
 def _as_session_index(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
@@ -376,7 +395,11 @@ def compute_dual_mom_weights(
 
 
 def compute_risk_parity_weights(closes: pd.DataFrame, cfg: EtfAllocConfig) -> pd.DataFrame:
+    """Inverse-vol weights over real ETFs only: ``1 / max(vol_60, vol_floor)`` (t-1)."""
+
     assets = [c for c in RISK_PARITY_ASSETS if c in closes.columns]
+    if not assets:
+        raise ValueError("No risk-parity assets available in close panel")
     px = closes[assets].astype(float)
     log_ret = np.log(px.replace(0, np.nan)).diff()
     vol = log_ret.rolling(cfg.vol_lookback, min_periods=cfg.vol_lookback).std() * np.sqrt(TRADING_DAYS)
@@ -384,21 +407,17 @@ def compute_risk_parity_weights(closes: pd.DataFrame, cfg: EtfAllocConfig) -> pd
     weights = pd.DataFrame(0.0, index=px.index, columns=assets)
     for ts in px.index:
         v = vol_sig.loc[ts]
-        inv = {}
+        inv: dict[str, float] = {}
         for sym in assets:
-            if sym == CASH_SYMBOL:
-                # Assign cash a floor vol so it can take residual if others missing,
-                # but prefer inverse-vol among available risky/gilt/gold.
+            if not np.isfinite(v.get(sym, np.nan)):
                 continue
-            if np.isfinite(v[sym]) and float(v[sym]) > 0:
-                inv[sym] = 1.0 / float(v[sym])
+            floored = max(float(v[sym]), float(cfg.vol_floor))
+            inv[sym] = 1.0 / floored
         if not inv:
-            weights.loc[ts, CASH_SYMBOL] = 1.0
+            # Equal-weight fallback until vols warm up.
+            for sym in assets:
+                weights.loc[ts, sym] = 1.0 / len(assets)
             continue
-        # Include LTGILTBEES / gold / equity; if LTGILT missing use cash sleeve.
-        if CASH_SYMBOL in assets and "LTGILTBEES" not in inv:
-            # Synthetic cash sleeve with low target vol proxy (~2%).
-            inv[CASH_SYMBOL] = 1.0 / 0.02
         total = sum(inv.values())
         for sym, w in inv.items():
             weights.loc[ts, sym] = w / total
@@ -420,8 +439,8 @@ def _apply_drift_buffer(
             out[sym] = t
     s = float(out.sum())
     if s <= 0:
-        out[:] = 0.0
-        out[CASH_SYMBOL] = 1.0
+        n = max(len(out), 1)
+        out[:] = 1.0 / n
         return out
     return out / s
 
@@ -447,127 +466,178 @@ def _run_etf_backtest_units(
     logger: HashChainedAuditLog | None = None,
 ) -> dict:
     if cfg.strategy == "dual_mom":
+        # Dual-mom may park unfilled / failed-momentum slots in CASH_65.
         symbols = [s for s in list(RISKY_DUAL) + [CASH_SYMBOL] if s in panel]
+        # Weight signals need CASH_65 in the close panel.
+        signal_symbols = symbols
     else:
         symbols = [s for s in RISK_PARITY_ASSETS if s in panel]
+        signal_symbols = symbols
 
-    closes = _close_panel(panel, symbols)
-    opens = _open_panel(panel, symbols)
-    aligned_idx = closes.dropna(how="all").index
-    closes = closes.reindex(aligned_idx)
-    opens = opens.reindex(aligned_idx)
+    # Ensure NIFTYBEES present for aligned B&H even if not in RP set (it is).
+    panel_symbols = sorted(set(signal_symbols) | {"NIFTYBEES"} | ({CASH_SYMBOL} if cfg.strategy == "dual_mom" else set()))
+    closes_all = _close_panel(panel, [s for s in panel_symbols if s in panel])
+    opens_all = _open_panel(panel, [s for s in panel_symbols if s in panel])
+    aligned_idx = closes_all.dropna(how="all").index
+    # Forward-fill per symbol so a single missing session (holiday mismatch) does not
+    # zero-out that sleeve's MTM and create a fake one-day drawdown spike.
+    closes_all = closes_all.reindex(aligned_idx).ffill()
+    opens_all = opens_all.reindex(aligned_idx).ffill()
+    closes = closes_all[symbols]
+    opens = opens_all[symbols]
+
     target_w = (
-        compute_dual_mom_weights(closes, cfg)
+        compute_dual_mom_weights(closes_all[[c for c in closes_all.columns if c in RISKY_DUAL or c == CASH_SYMBOL]], cfg)
         if cfg.strategy == "dual_mom"
         else compute_risk_parity_weights(closes, cfg)
     ).reindex(aligned_idx).fillna(0.0)
 
     equity = float(cfg.capital)
-    # shares/units; cash sleeve = units of CASH_65
     holdings = pd.Series(0.0, index=symbols)
-    cash_px0 = float(opens.iloc[0][CASH_SYMBOL]) if np.isfinite(opens.iloc[0][CASH_SYMBOL]) else 1000.0
-    holdings[CASH_SYMBOL] = equity / cash_px0
     current_w = pd.Series(0.0, index=symbols)
-    current_w[CASH_SYMBOL] = 1.0
-
     fees_total = 0.0
     turnover_notional = 0.0
     equity_rows: list[dict] = []
     rebalance_rows: list[dict] = []
-    days_since = cfg.rebalance
+    days_since = cfg.rebalance  # force invest on first post-warmup day
     warmup = max(cfg.mom_lookback, cfg.vol_lookback) + 2
+    active = False
+
+    def _port_value(px_row: pd.Series, holds: pd.Series) -> float:
+        total = 0.0
+        for sym in symbols:
+            px = float(px_row.get(sym, np.nan))
+            if np.isfinite(px) and px > 0:
+                total += float(holds.get(sym, 0.0)) * px
+        return total
+
+    def _rebalance(ts, open_px: pd.Series) -> None:
+        nonlocal holdings, current_w, equity, fees_total, turnover_notional, days_since
+        raw_target = target_w.loc[ts].reindex(symbols).fillna(0.0)
+        for sym in symbols:
+            if sym != CASH_SYMBOL and (not np.isfinite(open_px.get(sym, np.nan)) or float(open_px[sym]) <= 0):
+                raw_target[sym] = 0.0
+        if float(raw_target.sum()) <= 0:
+            if CASH_SYMBOL in symbols:
+                raw_target[CASH_SYMBOL] = 1.0
+            else:
+                raw_target[:] = 1.0 / max(len(symbols), 1)
+        else:
+            raw_target = raw_target / float(raw_target.sum())
+        desired = _apply_drift_buffer(raw_target, current_w.reindex(symbols).fillna(0.0), cfg.drift_buffer)
+
+        port_val = _port_value(open_px, holdings)
+        if port_val <= 0:
+            port_val = equity
+
+        day_fees = 0.0
+        day_turn = 0.0
+        new_holdings = holdings.copy()
+        for sym in symbols:
+            if sym == CASH_SYMBOL:
+                continue
+            px = float(open_px.get(sym, np.nan))
+            if not np.isfinite(px) or px <= 0:
+                continue
+            tgt_val = float(desired.get(sym, 0.0)) * port_val
+            cur_val = float(holdings.get(sym, 0.0)) * px
+            delta_val = tgt_val - cur_val
+            if abs(delta_val) < 1.0:
+                new_holdings[sym] = tgt_val / px
+                continue
+            fee = cfg.costs.trade_cost(sym, max(delta_val, 0.0), max(-delta_val, 0.0))
+            day_fees += fee
+            day_turn += abs(delta_val)
+            new_holdings[sym] = tgt_val / px
+
+        etf_val = 0.0
+        for sym in symbols:
+            if sym == CASH_SYMBOL:
+                continue
+            px = float(open_px.get(sym, np.nan))
+            if np.isfinite(px) and px > 0:
+                etf_val += float(new_holdings.get(sym, 0.0)) * px
+
+        if CASH_SYMBOL in symbols:
+            cash_px = float(open_px.get(CASH_SYMBOL, np.nan))
+            cash_val = max(0.0, port_val - etf_val - day_fees)
+            new_holdings[CASH_SYMBOL] = cash_val / cash_px if np.isfinite(cash_px) and cash_px > 0 else 0.0
+            equity = etf_val + cash_val
+        else:
+            # No cash sleeve: pay fees by scaling ETF notionals down pro-rata.
+            if etf_val > day_fees > 0:
+                scale = (etf_val - day_fees) / etf_val
+                for sym in symbols:
+                    new_holdings[sym] = float(new_holdings.get(sym, 0.0)) * scale
+                etf_val -= day_fees
+            equity = etf_val
+
+        holdings = new_holdings
+        fees_total += day_fees
+        turnover_notional += day_turn
+        if equity > 0:
+            for sym in symbols:
+                px = float(open_px.get(sym, np.nan))
+                current_w[sym] = (
+                    (float(holdings.get(sym, 0.0)) * px / equity) if np.isfinite(px) and px > 0 else 0.0
+                )
+        row = {"timestamp": ts, "equity": equity, "fees": day_fees, "turnover": day_turn}
+        row.update({f"w_{s}": float(current_w.get(s, 0.0)) for s in symbols})
+        rebalance_rows.append(row)
+        if logger is not None:
+            logger.append("REBALANCE", row)
+        days_since = 0
 
     for i, ts in enumerate(aligned_idx):
         open_px = opens.loc[ts]
         close_px = closes.loc[ts]
 
-        if i >= warmup and days_since >= cfg.rebalance:
-            raw_target = target_w.loc[ts].reindex(symbols).fillna(0.0)
-            for sym in symbols:
-                if sym != CASH_SYMBOL and (not np.isfinite(open_px.get(sym, np.nan)) or float(open_px[sym]) <= 0):
-                    raw_target[sym] = 0.0
-            if float(raw_target.sum()) <= 0:
-                raw_target[CASH_SYMBOL] = 1.0
-            else:
-                raw_target = raw_target / float(raw_target.sum())
-            desired = _apply_drift_buffer(raw_target, current_w.reindex(symbols).fillna(0.0), cfg.drift_buffer)
+        if i < warmup:
+            # Warm-up only: compute signals offline; do not mark portfolio equity yet.
+            continue
 
-            port_val = 0.0
-            for sym in symbols:
-                px = float(open_px.get(sym, np.nan))
-                if np.isfinite(px) and px > 0:
-                    port_val += float(holdings.get(sym, 0.0)) * px
-            if port_val <= 0:
-                port_val = equity
+        if not active:
+            # First post-warmup session: deploy full capital into target weights.
+            equity = float(cfg.capital)
+            holdings[:] = 0.0
+            current_w[:] = 0.0
+            days_since = cfg.rebalance
+            active = True
 
-            day_fees = 0.0
-            day_turn = 0.0
-            new_holdings = holdings.copy()
-            for sym in symbols:
-                px = float(open_px.get(sym, np.nan))
-                if not np.isfinite(px) or px <= 0:
-                    continue
-                tgt_val = float(desired.get(sym, 0.0)) * port_val
-                cur_val = float(holdings.get(sym, 0.0)) * px
-                delta_val = tgt_val - cur_val
-                if sym == CASH_SYMBOL:
-                    continue
-                if abs(delta_val) < 1.0:
-                    new_holdings[sym] = tgt_val / px
-                    continue
-                fee = cfg.costs.trade_cost(sym, max(delta_val, 0.0), max(-delta_val, 0.0))
-                day_fees += fee
-                day_turn += abs(delta_val)
-                new_holdings[sym] = tgt_val / px
-
-            etf_val = 0.0
-            for sym in symbols:
-                if sym == CASH_SYMBOL:
-                    continue
-                px = float(open_px.get(sym, np.nan))
-                if np.isfinite(px) and px > 0:
-                    etf_val += float(new_holdings.get(sym, 0.0)) * px
-            cash_px = float(open_px.get(CASH_SYMBOL, np.nan))
-            cash_val = max(0.0, port_val - etf_val - day_fees)
-            new_holdings[CASH_SYMBOL] = cash_val / cash_px if np.isfinite(cash_px) and cash_px > 0 else 0.0
-            holdings = new_holdings
-            fees_total += day_fees
-            turnover_notional += day_turn
-
-            equity = etf_val + cash_val
-            if equity > 0:
-                for sym in symbols:
-                    px = float(open_px.get(sym, np.nan))
-                    current_w[sym] = (float(holdings.get(sym, 0.0)) * px / equity) if np.isfinite(px) and px > 0 else 0.0
-            row = {"timestamp": ts, "equity": equity, "fees": day_fees, "turnover": day_turn}
-            row.update({f"w_{s}": float(current_w.get(s, 0.0)) for s in symbols})
-            rebalance_rows.append(row)
-            if logger is not None:
-                logger.append("REBALANCE", row)
-            days_since = 0
+        if days_since >= cfg.rebalance:
+            _rebalance(ts, open_px)
         else:
             days_since += 1
 
-        mtm = 0.0
-        for sym in symbols:
-            px = float(close_px.get(sym, np.nan))
-            if np.isfinite(px) and px > 0:
-                mtm += float(holdings.get(sym, 0.0)) * px
-        equity = mtm
+        equity = _port_value(close_px, holdings)
         equity_rows.append({"timestamp": ts, "equity": equity, "fees": fees_total})
+
+    if not equity_rows:
+        raise ValueError("No post-warmup equity rows; need longer history")
 
     eq_df = pd.DataFrame(equity_rows)
     equity_curve = eq_df["equity"].astype(float)
     stamps = pd.to_datetime(eq_df["timestamp"])
+    start_ts = stamps.iloc[0]
 
-    # Buy & hold NIFTYBEES benchmark on same window.
-    bh_curve = _buy_hold_benchmark(closes, "NIFTYBEES", cfg.capital, cfg.costs)
+    # Aligned B&H: buy NIFTYBEES on the exact first active post-warmup day.
+    bh_curve = _buy_hold_benchmark(
+        closes_all.loc[closes_all.index >= start_ts],
+        "NIFTYBEES",
+        cfg.capital,
+        cfg.costs,
+        start_ts=start_ts,
+        opens=opens_all.loc[opens_all.index >= start_ts],
+    )
 
     metrics = compute_performance_metrics(
-        equity_curve, stamps, trade_pnls=[], initial_capital=cfg.capital, periods_per_year=TRADING_DAYS
+        equity_curve,
+        stamps,
+        trade_pnls=[],
+        initial_capital=cfg.capital,
+        periods_per_year=TRADING_DAYS,
+        risk_free_rate=cfg.cash_yield,
     )
-    # Approximate trade pnls from daily equity diffs for PF/win-rate not meaningful for allocation;
-    # still report turnover/fees.
     years = max((stamps.iloc[-1] - stamps.iloc[0]).total_seconds() / (365.25 * 86400.0), 1e-9)
     ann_turnover = (turnover_notional / cfg.capital) / years if years > 0 else 0.0
     fees_pct_yr = ((fees_total / cfg.capital) / years) * 100.0 if years > 0 else 0.0
@@ -575,9 +645,15 @@ def _run_etf_backtest_units(
     metrics["total_fees_inr"] = round(float(fees_total), 2)
     metrics["fees_pct_per_year"] = round(float(fees_pct_yr), 4)
     metrics["n_rebalances"] = float(len(rebalance_rows))
+    metrics["start_ts"] = str(start_ts)
 
     bh_metrics = compute_performance_metrics(
-        bh_curve["equity"], bh_curve["timestamp"], [], cfg.capital, periods_per_year=TRADING_DAYS
+        bh_curve["equity"],
+        bh_curve["timestamp"],
+        [],
+        cfg.capital,
+        periods_per_year=TRADING_DAYS,
+        risk_free_rate=cfg.cash_yield,
     )
 
     gate = _etf_gate(metrics, bh_metrics)
@@ -590,6 +666,7 @@ def _run_etf_backtest_units(
         "rebalances": pd.DataFrame(rebalance_rows),
         "target_weights": target_w,
         "gate": gate,
+        "start_ts": start_ts,
     }
     if logger is not None:
         logger.append("BACKTEST_COMPLETE", {"metrics": metrics, "gate": gate})
@@ -601,14 +678,22 @@ def _buy_hold_benchmark(
     symbol: str,
     capital: float,
     costs: EtfCostModel,
+    start_ts: pd.Timestamp | None = None,
+    opens: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     if symbol not in closes.columns:
         raise ValueError(f"{symbol} missing for benchmark")
     px = closes[symbol].dropna()
+    if start_ts is not None:
+        px = px.loc[px.index >= start_ts]
     if px.empty:
         raise ValueError("empty benchmark series")
-    # Buy at first open proxy = first close (conservative); charge buy stamp+slip once.
-    entry = float(px.iloc[0])
+    if opens is not None and symbol in opens.columns and start_ts in opens.index:
+        entry = float(opens.loc[start_ts, symbol])
+    else:
+        entry = float(px.iloc[0])
+    if not np.isfinite(entry) or entry <= 0:
+        entry = float(px.iloc[0])
     buy_cost = costs.trade_cost(symbol, capital, 0.0)
     shares = (capital - buy_cost) / entry
     equity = shares * px.astype(float)
@@ -659,6 +744,7 @@ def generate_etf_report(result: dict, output_html: str | Path, title: str = "ETF
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     gate = result["gate"]
     kpi = pd.DataFrame({"Strategy": result["metrics"], "NIFTYBEES_BH": result["benchmark_metrics"]})
+    start = result.get("start_ts", "")
     html = f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"/><title>{title}</title>
 <style>
@@ -669,10 +755,13 @@ th{{background:#f3f4f6}} img{{max-width:100%}}
 .gate-pass{{color:#065f46;font-weight:600}}.gate-fail{{color:#991b1b;font-weight:600}}
 </style></head><body>
 <h1>{title}</h1>
-<p>Zero-lookahead monthly ETF allocation vs NIFTYBEES buy &amp; hold. Equity ETF STT 0.1% sell-side; gold/debt 0%; CASH_65 @ 6.5% p.a.</p>
+<p>Audited zero-lookahead monthly ETF allocation vs aligned NIFTYBEES buy &amp; hold
+(both start post-warmup: <code>{start}</code>).
+Sharpe is <b>excess-return</b> over 6.5% p.a. cash. Equity ETF STT 0.001% sell-side (rate 1e-5);
+gold/debt 0%. Risk parity uses NIFTYBEES+GOLDBEES+LTGILTBEES with vol floor 4% (no zero-vol cash in 1/vol).</p>
 <h2>Gate: <span class="{'gate-pass' if gate.get('passed') else 'gate-fail'}">{'PASS' if gate.get('passed') else 'FAIL'}</span></h2>
 <pre>{gate}</pre>
-<h2>Metrics</h2>{kpi.to_html()}
+<h2>Metrics (Excess Sharpe)</h2>{kpi.to_html()}
 <h2>Equity</h2><img src="data:image/png;base64,{b64}"/>
 </body></html>"""
     out_path.write_text(html, encoding="utf-8")
@@ -681,7 +770,7 @@ th{{background:#f3f4f6}} img{{max-width:100%}}
 
 def main(argv: list[str] | None = None) -> dict:
     parser = argparse.ArgumentParser(description="Indian multi-asset ETF allocation backtest")
-    parser.add_argument("--strategy", choices=("dual_mom", "risk_parity"), default="dual_mom")
+    parser.add_argument("--strategy", choices=("dual_mom", "risk_parity"), default="risk_parity")
     parser.add_argument("--top-k", type=int, default=2)
     parser.add_argument("--rebalance", type=int, default=21)
     parser.add_argument("--drift-buffer", type=float, default=0.03)
@@ -713,10 +802,11 @@ def main(argv: list[str] | None = None) -> dict:
     result = run_etf_backtest(panel, cfg=cfg, audit_path=audit)
     m, g, b = result["metrics"], result["gate"], result["benchmark_metrics"]
     print(
-        f"ETF {args.strategy} | CAGR={m['cagr_pct']:.2f}% Sharpe={m['sharpe_ratio']:.2f} "
-        f"MaxDD={m['max_drawdown_pct']:.2f}% AnnTO={m['ann_turnover']:.2f}x "
-        f"Fees/yr={m['fees_pct_per_year']:.3f}% | BH Sharpe={b['sharpe_ratio']:.2f} "
-        f"BH MaxDD={b['max_drawdown_pct']:.2f}% | GATE={'PASS' if g['passed'] else 'FAIL'}"
+        f"ETF {args.strategy} | start={m.get('start_ts')} CAGR={m['cagr_pct']:.2f}% "
+        f"ExcessSharpe={m['sharpe_ratio']:.2f} MaxDD={m['max_drawdown_pct']:.2f}% "
+        f"AnnTO={m['ann_turnover']:.2f}x Fees/yr={m['fees_pct_per_year']:.3f}% | "
+        f"BH ExcessSharpe={b['sharpe_ratio']:.2f} BH MaxDD={b['max_drawdown_pct']:.2f}% | "
+        f"GATE={'PASS' if g['passed'] else 'FAIL'}"
     )
     if args.report is not None:
         path = generate_etf_report(result, args.report, title=f"ETF {args.strategy}")

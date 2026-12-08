@@ -57,13 +57,20 @@ def compute_performance_metrics(
     trade_pnls: list[float],
     initial_capital: float,
     periods_per_year: float | None = None,
+    risk_free_rate: float = 0.0,
 ) -> dict[str, float]:
-    """CAGR, Calmar, profit factor, drawdown, win rate, Sharpe, and Sortino."""
+    """CAGR, Calmar, profit factor, drawdown, win rate, Sharpe, and Sortino.
+
+    When ``risk_free_rate`` > 0 (annualized, e.g. 0.065), Sharpe/Sortino use
+    excess bar returns over the compounded per-period risk-free rate.
+    """
 
     if initial_capital <= 0:
         raise ValueError("initial_capital must be positive")
     if periods_per_year is not None and periods_per_year <= 0:
         raise ValueError("periods_per_year must be positive")
+    if risk_free_rate < 0:
+        raise ValueError("risk_free_rate must be >= 0")
 
     equity = equity_curve.astype(float).reset_index(drop=True)
     stamps = pd.to_datetime(pd.Series(timestamps).reset_index(drop=True))
@@ -110,12 +117,14 @@ def compute_performance_metrics(
     avg_daily_return_pct = 0.0
     returns = equity.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
     ann_periods = float(periods_per_year) if periods_per_year is not None else infer_periods_per_year(stamps)
-    if len(equity) >= 3 and len(returns) >= 2 and float(returns.std(ddof=1)) > 0:
+    period_rf = (1.0 + float(risk_free_rate)) ** (1.0 / ann_periods) - 1.0 if ann_periods > 0 else 0.0
+    excess = returns - period_rf
+    if len(equity) >= 3 and len(excess) >= 2 and float(excess.std(ddof=1)) > 0:
         scale = math.sqrt(ann_periods)
-        sharpe = float(returns.mean() / returns.std(ddof=1) * scale)
-        downside = returns[returns < 0]
+        sharpe = float(excess.mean() / excess.std(ddof=1) * scale)
+        downside = excess[excess < 0]
         if len(downside) >= 2 and float(downside.std(ddof=1)) > 0:
-            sortino = float(returns.mean() / downside.std(ddof=1) * scale)
+            sortino = float(excess.mean() / downside.std(ddof=1) * scale)
     if len(returns) >= 3:
         skewness = _finite_or_zero(float(returns.skew()))
         kurtosis = _finite_or_zero(float(returns.kurtosis()))
@@ -141,4 +150,5 @@ def compute_performance_metrics(
         "avg_daily_return_pct": round(avg_daily_return_pct, 4),
         "skewness": round(skewness, 4),
         "kurtosis": round(kurtosis, 4),
+        "risk_free_rate": float(risk_free_rate),
     }
