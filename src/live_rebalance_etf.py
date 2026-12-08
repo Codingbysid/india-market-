@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .broker_data import KiteDataAdapter
+from .broker_data import KiteDataAdapter, resolve_kite_tokens
 from .etf_allocation import (
     RISK_PARITY_ASSETS,
     TRADING_DAYS,
@@ -22,7 +22,6 @@ from .etf_allocation import (
     _fetch_kite_daily,
     _try_kite,
 )
-from .fetch_basket import resolve_kite_tokens
 
 DEFAULT_SYMBOLS = tuple(RISK_PARITY_ASSETS)
 DEFAULT_LOG = Path("logs") / "rebalance_history.jsonl"

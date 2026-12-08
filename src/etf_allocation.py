@@ -1,4 +1,4 @@
-"""Multi-asset Indian ETF allocation: dual momentum and risk parity (delivery costs)."""
+"""Indian ETF risk-parity allocation backtest (delivery costs)."""
 
 from __future__ import annotations
 
@@ -18,9 +18,8 @@ import numpy as np
 import pandas as pd
 
 from .audit_log import HashChainedAuditLog
-from .broker_data import KiteDataAdapter, _normalize_ohlcv, _safe_symbol
+from .broker_data import KiteDataAdapter, _normalize_ohlcv, _safe_symbol, resolve_kite_tokens
 from .data_scrub import scrub_nse_ohlcv
-from .fetch_basket import resolve_kite_tokens
 from .metrics import compute_performance_metrics
 
 DEFAULT_CACHE_DIR = Path("data/cache_etf")
@@ -28,10 +27,9 @@ CASH_SYMBOL = "CASH_65"
 CASH_YIELD = 0.065
 TRADING_DAYS = 252.0
 
-EQUITY_ETFS = ("NIFTYBEES", "JUNIORBEES", "MID150BEES")
+EQUITY_ETFS = ("NIFTYBEES",)
 GOLD_ETFS = ("GOLDBEES",)
 DEBT_ETFS = ("LTGILTBEES",)
-RISKY_DUAL = ("NIFTYBEES", "JUNIORBEES", "MID150BEES", "GOLDBEES")
 # Real market sleeves only — never put zero-vol CASH_65 inside inverse-vol RP.
 RISK_PARITY_ASSETS = ("NIFTYBEES", "GOLDBEES", "LTGILTBEES")
 VOL_FLOOR = 0.04
@@ -81,10 +79,8 @@ class EtfCostModel:
 @dataclass(frozen=True)
 class EtfAllocConfig:
     strategy: str = "risk_parity"
-    top_k: int = 2
     rebalance: int = 21
     drift_buffer: float = 0.03
-    mom_lookback: int = 126
     vol_lookback: int = 60
     vol_floor: float = VOL_FLOOR
     capital: float = 1_500_000.0
@@ -92,10 +88,8 @@ class EtfAllocConfig:
     costs: EtfCostModel = field(default_factory=EtfCostModel)
 
     def __post_init__(self) -> None:
-        if self.strategy not in {"dual_mom", "risk_parity"}:
-            raise ValueError("strategy must be dual_mom or risk_parity")
-        if self.top_k < 1:
-            raise ValueError("top_k must be >= 1")
+        if self.strategy != "risk_parity":
+            raise ValueError("only risk_parity is supported")
         if self.rebalance < 1:
             raise ValueError("rebalance must be >= 1")
         if self.drift_buffer < 0:
@@ -338,62 +332,6 @@ def _open_panel(panel: dict[str, pd.DataFrame], symbols: list[str]) -> pd.DataFr
     return pd.concat(series, axis=1, sort=True)
 
 
-def compute_dual_mom_weights(
-    closes: pd.DataFrame,
-    cfg: EtfAllocConfig,
-) -> pd.DataFrame:
-    """Target weights on each date using strictly ``t-1`` momentum/vol (no lookahead)."""
-
-    risky = [c for c in RISKY_DUAL if c in closes.columns]
-    if CASH_SYMBOL not in closes.columns:
-        raise ValueError("CASH_65 required in close panel")
-    px = closes[risky + [CASH_SYMBOL]].astype(float)
-    # Shifted inputs: signals at t use info through t-1.
-    ret_126 = px[risky].pct_change(cfg.mom_lookback)
-    cash_ret_126 = px[CASH_SYMBOL].pct_change(cfg.mom_lookback)
-    log_ret = np.log(px[risky]).diff()
-    vol_60 = log_ret.rolling(cfg.vol_lookback, min_periods=cfg.vol_lookback).std() * np.sqrt(TRADING_DAYS)
-
-    ret_sig = ret_126.shift(1)
-    cash_sig = cash_ret_126.shift(1)
-    vol_sig = vol_60.shift(1)
-
-    weights = pd.DataFrame(0.0, index=px.index, columns=list(px.columns))
-    for ts in px.index:
-        r = ret_sig.loc[ts]
-        c = cash_sig.loc[ts]
-        v = vol_sig.loc[ts]
-        if not np.isfinite(c):
-            weights.loc[ts, CASH_SYMBOL] = 1.0
-            continue
-        eligible = []
-        for sym in risky:
-            if not np.isfinite(r[sym]) or not np.isfinite(v[sym]) or v[sym] <= 0:
-                continue
-            if float(r[sym]) > float(c):
-                eligible.append((sym, 1.0 / float(v[sym])))
-        eligible.sort(key=lambda x: x[1], reverse=True)
-        chosen = eligible[: cfg.top_k]
-        if not chosen:
-            weights.loc[ts, CASH_SYMBOL] = 1.0
-            continue
-        inv_sum = sum(w for _, w in chosen)
-        risky_w = 0.0
-        for sym, inv in chosen:
-            w = inv / inv_sum
-            weights.loc[ts, sym] = w
-            risky_w += w
-        # Unfilled slots (top_k not fully filled) go to cash.
-        fill_frac = len(chosen) / float(cfg.top_k)
-        # When fewer than top_k pass, scale chosen to fill_frac and rest cash.
-        if fill_frac < 1.0:
-            weights.loc[ts, [s for s, _ in chosen]] *= fill_frac
-            weights.loc[ts, CASH_SYMBOL] = 1.0 - fill_frac
-        else:
-            weights.loc[ts, CASH_SYMBOL] = max(0.0, 1.0 - risky_w)
-    return weights
-
-
 def compute_risk_parity_weights(closes: pd.DataFrame, cfg: EtfAllocConfig) -> pd.DataFrame:
     """Inverse-vol weights over real ETFs only: ``1 / max(vol_60, vol_floor)`` (t-1)."""
 
@@ -465,17 +403,10 @@ def _run_etf_backtest_units(
     cfg: EtfAllocConfig,
     logger: HashChainedAuditLog | None = None,
 ) -> dict:
-    if cfg.strategy == "dual_mom":
-        # Dual-mom may park unfilled / failed-momentum slots in CASH_65.
-        symbols = [s for s in list(RISKY_DUAL) + [CASH_SYMBOL] if s in panel]
-        # Weight signals need CASH_65 in the close panel.
-        signal_symbols = symbols
-    else:
-        symbols = [s for s in RISK_PARITY_ASSETS if s in panel]
-        signal_symbols = symbols
-
-    # Ensure NIFTYBEES present for aligned B&H even if not in RP set (it is).
-    panel_symbols = sorted(set(signal_symbols) | {"NIFTYBEES"} | ({CASH_SYMBOL} if cfg.strategy == "dual_mom" else set()))
+    symbols = [s for s in RISK_PARITY_ASSETS if s in panel]
+    if not symbols:
+        raise ValueError("No risk-parity assets present in panel")
+    panel_symbols = sorted(set(symbols) | {"NIFTYBEES"})
     closes_all = _close_panel(panel, [s for s in panel_symbols if s in panel])
     opens_all = _open_panel(panel, [s for s in panel_symbols if s in panel])
     aligned_idx = closes_all.dropna(how="all").index
@@ -486,11 +417,7 @@ def _run_etf_backtest_units(
     closes = closes_all[symbols]
     opens = opens_all[symbols]
 
-    target_w = (
-        compute_dual_mom_weights(closes_all[[c for c in closes_all.columns if c in RISKY_DUAL or c == CASH_SYMBOL]], cfg)
-        if cfg.strategy == "dual_mom"
-        else compute_risk_parity_weights(closes, cfg)
-    ).reindex(aligned_idx).fillna(0.0)
+    target_w = compute_risk_parity_weights(closes, cfg).reindex(aligned_idx).fillna(0.0)
 
     equity = float(cfg.capital)
     holdings = pd.Series(0.0, index=symbols)
@@ -500,7 +427,7 @@ def _run_etf_backtest_units(
     equity_rows: list[dict] = []
     rebalance_rows: list[dict] = []
     days_since = cfg.rebalance  # force invest on first post-warmup day
-    warmup = max(cfg.mom_lookback, cfg.vol_lookback) + 2
+    warmup = cfg.vol_lookback + 2
     active = False
 
     def _port_value(px_row: pd.Series, holds: pd.Series) -> float:
@@ -769,9 +696,7 @@ gold/debt 0%. Risk parity uses NIFTYBEES+GOLDBEES+LTGILTBEES with vol floor 4% (
 
 
 def main(argv: list[str] | None = None) -> dict:
-    parser = argparse.ArgumentParser(description="Indian multi-asset ETF allocation backtest")
-    parser.add_argument("--strategy", choices=("dual_mom", "risk_parity"), default="risk_parity")
-    parser.add_argument("--top-k", type=int, default=2)
+    parser = argparse.ArgumentParser(description="Indian ETF risk-parity backtest")
     parser.add_argument("--rebalance", type=int, default=21)
     parser.add_argument("--drift-buffer", type=float, default=0.03)
     parser.add_argument("--years", type=float, default=7.0)
@@ -783,33 +708,31 @@ def main(argv: list[str] | None = None) -> dict:
     parser.add_argument("--audit", type=Path, default=None)
     args = parser.parse_args(argv)
 
-    symbols = list(EQUITY_ETFS + GOLD_ETFS + DEBT_ETFS)
+    symbols = list(RISK_PARITY_ASSETS)
     need_fetch = args.fetch or args.force_fetch or any(
         not (args.cache_dir / f"{_safe_symbol(s)}_1d.parquet").is_file() for s in symbols
     )
     if need_fetch:
         fetch_etf_panel(symbols=symbols, years=args.years, cache_dir=args.cache_dir, force=args.force_fetch)
 
-    panel = load_etf_panel(symbols + [CASH_SYMBOL], cache_dir=args.cache_dir)
+    panel = load_etf_panel(symbols, cache_dir=args.cache_dir)
     cfg = EtfAllocConfig(
-        strategy=args.strategy,
-        top_k=args.top_k,
         rebalance=args.rebalance,
         drift_buffer=args.drift_buffer,
         capital=args.capital,
     )
-    audit = args.audit or Path("logs") / f"etf_{args.strategy}_audit.jsonl"
+    audit = args.audit or Path("logs") / "etf_risk_parity_audit.jsonl"
     result = run_etf_backtest(panel, cfg=cfg, audit_path=audit)
     m, g, b = result["metrics"], result["gate"], result["benchmark_metrics"]
     print(
-        f"ETF {args.strategy} | start={m.get('start_ts')} CAGR={m['cagr_pct']:.2f}% "
+        f"ETF risk_parity | start={m.get('start_ts')} CAGR={m['cagr_pct']:.2f}% "
         f"ExcessSharpe={m['sharpe_ratio']:.2f} MaxDD={m['max_drawdown_pct']:.2f}% "
         f"AnnTO={m['ann_turnover']:.2f}x Fees/yr={m['fees_pct_per_year']:.3f}% | "
         f"BH ExcessSharpe={b['sharpe_ratio']:.2f} BH MaxDD={b['max_drawdown_pct']:.2f}% | "
         f"GATE={'PASS' if g['passed'] else 'FAIL'}"
     )
     if args.report is not None:
-        path = generate_etf_report(result, args.report, title=f"ETF {args.strategy}")
+        path = generate_etf_report(result, args.report, title="ETF risk_parity")
         print(f"Report -> {path}")
     return result
 

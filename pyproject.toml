@@ -1,9 +1,9 @@
 [project]
-name = "confluence-weapon"
-version = "0.1.0"
-description = "NSE research backtest: Weapon Candle confluence with SEBI-style guardrails and a hash-chained audit log."
+name = "india-etf-risk-parity"
+version = "0.2.0"
+description = "Audited NSE ETF risk-parity backtest and dry-run-first Zerodha/Kite monthly rebalance."
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.26", "pandas>=2.1"]
+dependencies = ["numpy>=1.26", "pandas>=2.1", "matplotlib>=3.8", "pyarrow>=15.0"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

@@ -3,5 +3,5 @@ pandas>=2.1
 pytest>=8.0
 matplotlib>=3.8
 pyarrow>=15.0
-# Optional: hmmlearn (alternate Gaussian HMM backend) and kiteconnect / dhanhq
-# for live historical downloads. The NumPy HMM and CSV loader work without them.
+# Optional live brokers:
+# kiteconnect
