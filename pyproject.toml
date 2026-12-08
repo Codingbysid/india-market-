@@ -1,0 +1,10 @@
+[project]
+name = "confluence-weapon"
+version = "0.1.0"
+description = "NSE research backtest: Weapon Candle confluence with SEBI-style guardrails and a hash-chained audit log."
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26", "pandas>=2.1"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
